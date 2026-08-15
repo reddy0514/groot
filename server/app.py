@@ -3,6 +3,7 @@ Groot - Server ("The Brain")
 Runs on: Windows laptop
 """
 
+import asyncio
 import json
 import time
 from datetime import datetime
@@ -62,11 +63,22 @@ async def websocket_endpoint(websocket: WebSocket):
 
             print(f"[server] received -> {user_text}")
 
-            t0 = time.time()
-            reply = ask_ollama(user_text)
-            print(f"[server] LLM took {time.time() - t0:.2f}s")
-
-            await websocket.send_text(json.dumps({"type": "assistant_text", "text": reply}))
+            try:
+                t0 = time.time()
+                reply = await asyncio.to_thread(ask_ollama, user_text)
+                print(f"[server] LLM took {time.time() - t0:.2f}s")
+                await websocket.send_text(json.dumps({"type": "assistant_text", "text": reply}))
+            except Exception:
+                import traceback
+                print("[server] ERROR handling message:")
+                traceback.print_exc()
+                try:
+                    await websocket.send_text(json.dumps({
+                        "type": "assistant_text",
+                        "text": "Sorry, I ran into an error processing that. Can you try again?"
+                    }))
+                except Exception:
+                    pass
 
     except WebSocketDisconnect:
         print("[server] client disconnected")
