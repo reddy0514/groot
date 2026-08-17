@@ -36,3 +36,28 @@ class BrainClient:
     async def close(self):
         if self.ws is not None:
             await self.ws.close()
+
+
+if __name__ == "__main__":
+    # Quick manual test -- only runs when you execute this file directly,
+    # e.g. `python3 ws_client.py`. Does NOT run when this file is imported
+    # by main.py later.
+    import asyncio
+
+    WINDOWS_IP = "192.168.1.13"
+
+    async def _test():
+        client = BrainClient(WINDOWS_IP)
+        await client.connect()
+        print("Connected! Type a message (or 'quit' to exit).")
+
+        while True:
+            text = input("You: ")
+            if text.lower() in ("quit", "exit"):
+                break
+            reply = await client.send_text(text, speaker="reddy")
+            print(f"Groot: {reply}")
+
+        await client.close()
+
+    asyncio.run(_test())
