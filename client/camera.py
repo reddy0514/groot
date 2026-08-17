@@ -1,16 +1,9 @@
 """
-Groot Camera System
+Groot - Continuous Camera System
 Runs on: Mac
 
 The Mac captures camera frames.
-The Windows Groot server performs face recognition.
-
-The Mac does NOT need:
-    face_recognition
-    dlib
-
-It only needs:
-    OpenCV
+Windows performs face detection and recognition.
 """
 
 from __future__ import annotations
@@ -37,13 +30,10 @@ class Camera:
         self.cap: Optional[cv2.VideoCapture] = None
 
     # =========================================================
-    # START CAMERA
+    # START
     # =========================================================
 
     def start(self) -> bool:
-        """
-        Start the Mac camera.
-        """
 
         if self.cap is not None:
             return True
@@ -62,7 +52,6 @@ class Camera:
             )
 
             self.cap = None
-
             return False
 
         self.cap.set(
@@ -75,50 +64,34 @@ class Camera:
             self.height,
         )
 
-        # Warm up camera
-        for _ in range(5):
+        # Warm up
+        for _ in range(10):
             self.cap.read()
 
-        print(
-            "[camera] Camera started."
-        )
+        print("[camera] Camera started.")
 
         return True
 
     # =========================================================
-    # CAPTURE FRAME
+    # CAPTURE
     # =========================================================
 
     def capture_frame(self):
-        """
-        Capture one frame.
-
-        Returns:
-            OpenCV BGR frame
-            None if capture fails
-        """
 
         if self.cap is None:
 
             if not self.start():
                 return None
 
-        success, frame = (
-            self.cap.read()
-        )
+        success, frame = self.cap.read()
 
         if not success:
-
-            print(
-                "[camera] Failed to capture frame."
-            )
-
             return None
 
         return frame
 
     # =========================================================
-    # JPEG
+    # BASE64
     # =========================================================
 
     @staticmethod
@@ -126,30 +99,20 @@ class Camera:
         frame,
         quality: int = 80,
     ) -> Optional[str]:
-        """
-        Convert OpenCV frame to Base64 JPEG.
-        """
 
         if frame is None:
             return None
 
-        encode_params = [
-            cv2.IMWRITE_JPEG_QUALITY,
-            quality,
-        ]
-
         success, encoded = cv2.imencode(
             ".jpg",
             frame,
-            encode_params,
+            [
+                cv2.IMWRITE_JPEG_QUALITY,
+                quality,
+            ],
         )
 
         if not success:
-
-            print(
-                "[camera] JPEG encoding failed."
-            )
-
             return None
 
         return base64.b64encode(
@@ -157,17 +120,13 @@ class Camera:
         ).decode("utf-8")
 
     # =========================================================
-    # CAPTURE JPEG
+    # CAPTURE BASE64
     # =========================================================
 
     def capture_base64(
         self,
         quality: int = 80,
     ) -> Optional[str]:
-        """
-        Capture one frame and convert it
-        directly to Base64 JPEG.
-        """
 
         frame = self.capture_frame()
 
@@ -176,70 +135,77 @@ class Camera:
 
         return self.frame_to_base64(
             frame,
-            quality=quality,
+            quality,
         )
 
     # =========================================================
-    # CLOSE
+    # CONTINUOUS FRAME GENERATOR
+    # =========================================================
+
+    def frames(
+        self,
+        interval: float = 0.1,
+        quality: int = 75,
+    ):
+        """
+        Continuously capture frames.
+
+        interval:
+            Time between yielded frames.
+
+        Example:
+            0.1 = approximately 10 FPS.
+        """
+
+        if self.cap is None:
+            self.start()
+
+        while self.cap is not None:
+
+            frame = self.capture_frame()
+
+            if frame is not None:
+
+                image_b64 = (
+                    self.frame_to_base64(
+                        frame,
+                        quality,
+                    )
+                )
+
+                if image_b64:
+                    yield image_b64
+
+            time.sleep(interval)
+
+    # =========================================================
+    # STOP
     # =========================================================
 
     def stop(self):
-        """
-        Release camera.
-        """
 
         if self.cap is not None:
 
             try:
                 self.cap.release()
-
             except Exception:
                 pass
 
             self.cap = None
 
-        print(
-            "[camera] Camera stopped."
-        )
-
-    # =========================================================
-    # CONTEXT MANAGER
-    # =========================================================
-
-    def __enter__(self):
-        self.start()
-        return self
-
-    def __exit__(
-        self,
-        exc_type,
-        exc_value,
-        traceback,
-    ):
-        self.stop()
+        print("[camera] Camera stopped.")
 
 
-# =============================================================
-# CAMERA TEST
-# =============================================================
-
-def camera_test():
+if __name__ == "__main__":
 
     camera = Camera()
 
     if not camera.start():
-        return
+        raise SystemExit(1)
 
     print()
-    print(
-        "Camera test started."
-    )
-    print(
-        "Press SPACE to capture."
-    )
-    print(
-        "Press Q to quit."
-    )
+    print("Camera test running.")
+    print("Press Q to quit.")
 
     try:
 
@@ -260,28 +226,7 @@ def camera_test():
             if key == ord("q"):
                 break
 
-            if key == ord(" "):
-
-                image_b64 = (
-                    camera.frame_to_base64(
-                        frame
-                    )
-                )
-
-                if image_b64:
-
-                    print(
-                        "[camera] "
-                        f"Captured image: "
-                        f"{len(image_b64)} bytes"
-                    )
-
     finally:
 
         camera.stop()
-
         cv2.destroyAllWindows()
-
-
-if __name__ == "__main__":
-    camera_test()
