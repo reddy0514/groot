@@ -1,394 +1,457 @@
 """
-Groot - Main entry point
+Groot - Main Client
 
 Runs on:
     Mac laptop
 
 Responsibilities:
-    1. Listen for the user
-    2. Convert speech to text
-    3. Send text to Windows brain server
-    4. Receive response
-    5. Speak response
-    6. Return to listening
-
-Anti-self-hearing design:i
-
-    LISTENING
-        ↓
-    THINKING
-        ↓
-    SPEAKING
-        ↓
-    COOLDOWN
-        ↓
-    LISTENING
-
-GROOT never intentionally listens while its TTS is running.
-
-Run:
-
-    python3 main.py --server 192.168.1.13
+    - Camera
+    - Face identification
+    - Microphone
+    - Speech recognition
+    - WebSocket communication
+    - Text-to-speech
 """
 
 from __future__ import annotations
 
-import argparse
 import asyncio
 import time
-from enum import Enum
 
-from audio import SpeechToText, TextToSpeech
+from audio import AudioSystem
+from camera import Camera
 from ws_client import BrainClient
 
 
-# ---------------------------------------------------------
-# Configuration
-# ---------------------------------------------------------
+# ============================================================
+# CONFIGURATION
+# ============================================================
 
-EXIT_PHRASES = {
-    "quit",
-    "stop",
-    "exit",
-    "goodbye groot",
-    "quit groot",
-    "stop listening",
-    "shut down",
-    "shutdown",
-}
+WINDOWS_IP = "192.168.1.13"
+
+SERVER_PORT = 8765
 
 DEFAULT_SPEAKER = "reddy"
 
-# Time after GROOT finishes speaking before microphone opens.
-# Increase to 1.5 or 2.0 if your speakers are loud.
-POST_SPEECH_COOLDOWN = 1.0
+# How often Groot checks the face.
+# 5 seconds is enough for a personal assistant.
+FACE_CHECK_INTERVAL = 5.0
 
-# Ignore speech that looks like GROOT's own recently spoken text.
-SELF_SPEECH_PROTECTION_SECONDS = 4.0
-
-# Minimum time between processing commands.
-COMMAND_COOLDOWN = 0.25
+# Wait after Groot finishes speaking
+# before opening microphone again.
+LISTEN_COOLDOWN = 0.8
 
 
-# ---------------------------------------------------------
-# Assistant states
-# ---------------------------------------------------------
-
-class GrootState(Enum):
-    STARTING = "starting"
-    LISTENING = "listening"
-    THINKING = "thinking"
-    SPEAKING = "speaking"
-    COOLDOWN = "cooldown"
-    SHUTTING_DOWN = "shutting_down"
-
-
-# ---------------------------------------------------------
-# Utility functions
-# ---------------------------------------------------------
-
-def normalize_command(text: str) -> str:
-    """
-    Normalize a recognized command for comparisons.
-    """
-
-    return (
-        text
-        .lower()
-        .strip()
-        .strip(" .,!?")
-    )
-
-
-def is_exit_command(text: str) -> bool:
-    """
-    Determine whether the user wants GROOT to stop.
-    """
-
-    normalized = normalize_command(text)
-
-    if normalized in EXIT_PHRASES:
-        return True
-
-    return False
-
-
-# ---------------------------------------------------------
+# ============================================================
 # GROOT
-# ---------------------------------------------------------
+# ============================================================
 
 class Groot:
-    def __init__(
-        self,
-        server_ip: str,
-        speaker: str = DEFAULT_SPEAKER,
-    ):
-        self.server_ip = server_ip
-        self.speaker = speaker
 
-        self.state = GrootState.STARTING
+    def __init__(self):
 
-        self.stt = SpeechToText()
+        print()
+        print(
+            "========================================"
+        )
+        print(
+            "          GROOT AI ASSISTANT"
+        )
+        print(
+            "========================================"
+        )
 
-        self.tts = TextToSpeech(
-            voice="Samantha",
-            rate=185,
+        # ----------------------------------------------------
+        # Audio
+        # ----------------------------------------------------
+
+        print(
+            "[groot] Initializing audio..."
+        )
+
+        self.audio = AudioSystem(
+            voice="Samantha"
+        )
+
+        # ----------------------------------------------------
+        # Camera
+        # ----------------------------------------------------
+
+        print(
+            "[groot] Initializing camera..."
+        )
+
+        self.camera = Camera(
+            camera_index=0,
+            width=640,
+            height=480,
+        )
+
+        # ----------------------------------------------------
+        # WebSocket
+        # ----------------------------------------------------
+
+        print(
+            "[groot] Initializing brain connection..."
         )
 
         self.brain = BrainClient(
-            server_ip,
+            server_ip=WINDOWS_IP,
+            port=SERVER_PORT,
         )
 
-        self.last_spoken_text = ""
-        self.last_spoken_at = 0.0
+        # ----------------------------------------------------
+        # Identity
+        # ----------------------------------------------------
 
-        self.last_command_at = 0.0
+        self.current_user = "unknown"
 
-    # -----------------------------------------------------
-    # State
-    # -----------------------------------------------------
+        self.last_face_check = 0.0
 
-    def set_state(self, state: GrootState):
-        self.state = state
+        self.running = True
+
+        print()
+        print(
+            "[groot] Initialization complete."
+        )
+
+    # ========================================================
+    # CONNECT
+    # ========================================================
+
+    async def connect(self):
 
         print(
-            f"[main] State: {state.value.upper()}"
-        )
-
-    # -----------------------------------------------------
-    # Speaking
-    # -----------------------------------------------------
-
-    async def speak(self, text: str):
-        """
-        Speak without blocking the asyncio event loop.
-
-        IMPORTANT:
-        TextToSpeech.say() itself blocks until macOS finishes
-        speaking.
-        """
-
-        if not text:
-            return
-
-        self.set_state(
-            GrootState.SPEAKING
-        )
-
-        self.last_spoken_text = text
-        self.last_spoken_at = time.monotonic()
-
-        await asyncio.to_thread(
-            self.tts.say,
-            text,
-        )
-
-        # Give the room/microphone time to settle.
-        self.set_state(
-            GrootState.COOLDOWN
-        )
-
-        print(
-            "[audio] Waiting for speaker echo to settle..."
-        )
-
-        await asyncio.sleep(
-            POST_SPEECH_COOLDOWN
-        )
-
-    # -----------------------------------------------------
-    # Self speech detection
-    # -----------------------------------------------------
-
-    def is_recent_self_speech(
-        self,
-        heard: str,
-    ) -> bool:
-        """
-        Determine whether the microphone probably heard GROOT.
-        """
-
-        if not self.last_spoken_text:
-            return False
-
-        age = (
-            time.monotonic()
-            - self.last_spoken_at
-        )
-
-        if age > SELF_SPEECH_PROTECTION_SECONDS:
-            return False
-
-        return TextToSpeech.is_similar_to(
-            heard,
-            self.last_spoken_text,
-            threshold=0.60,
-        )
-
-    # -----------------------------------------------------
-    # Listening
-    # -----------------------------------------------------
-
-    async def listen(self):
-        """
-        Listen in a background thread so the asyncio loop
-        remains responsive.
-        """
-
-        self.set_state(
-            GrootState.LISTENING
-        )
-
-        heard = await asyncio.to_thread(
-            self.stt.listen_once
-        )
-
-        return heard
-
-    # -----------------------------------------------------
-    # Brain
-    # -----------------------------------------------------
-
-    async def ask_brain(
-        self,
-        text: str,
-    ) -> str:
-        """
-        Send the user's request to the Windows brain.
-        """
-
-        self.set_state(
-            GrootState.THINKING
-        )
-
-        print(
-            f"[brain] Sending: {text}"
-        )
-
-        try:
-            reply = await self.brain.send_text(
-                text,
-                speaker=self.speaker,
-            )
-
-        except Exception as exc:
-            print(
-                f"[brain] ERROR: {exc}"
-            )
-
-            return (
-                "I'm having trouble reaching "
-                "the brain server."
-            )
-
-        if not reply:
-            return (
-                "I didn't get a response "
-                "from the brain."
-            )
-
-        print(
-            f"[brain] Reply: {reply}"
-        )
-
-        return reply
-
-    # -----------------------------------------------------
-    # Startup
-    # -----------------------------------------------------
-
-    async def startup(self):
-        """
-        Connect to the Windows brain and announce startup.
-        """
-
-        print(
-            "[main] Starting up Groot..."
-        )
-
-        print(
-            f"[ws_client] Connecting to "
-            f"{self.server_ip}:8765..."
+            "[groot] Connecting to Windows brain..."
         )
 
         await self.brain.connect()
 
-        await self.speak(
-            "Groot is online. I'm listening."
-        )
-
-        self.set_state(
-            GrootState.LISTENING
-        )
-
         print(
-            "[main] Ready."
+            "[groot] Connected to Groot brain."
         )
 
-        print(
-            "[main] Say 'quit', 'exit', "
-            "or 'stop listening' to exit."
-        )
+    # ========================================================
+    # FACE
+    # ========================================================
 
-    # -----------------------------------------------------
-    # Main loop
-    # -----------------------------------------------------
-
-    async def run(self):
+    async def identify_user(
+        self,
+        force: bool = False,
+    ):
         """
-        Main GROOT assistant loop.
+        Capture a camera frame and ask the
+        Windows server to identify the person.
         """
 
-        await self.startup()
+        now = time.monotonic()
 
-        try:
-            while True:
+        if not force:
 
-                # -----------------------------------------
-                # LISTEN
-                # -----------------------------------------
+            if (
+                now
+                - self.last_face_check
+                < FACE_CHECK_INTERVAL
+            ):
 
-                heard = await self.listen()
+                return self.current_user
 
-                if not heard:
-                    continue
+        self.last_face_check = now
 
-                heard_clean = normalize_command(
-                    heard
-                )
+        print(
+            "[groot] Checking face..."
+        )
+
+        image_b64 = (
+            await asyncio.to_thread(
+                self.camera.capture_base64,
+                75,
+            )
+        )
+
+        if not image_b64:
+
+            print(
+                "[groot] Camera frame unavailable."
+            )
+
+            return self.current_user
+
+        result = (
+            await self.brain.identify_face(
+                image_b64
+            )
+        )
+
+        status = result.get(
+            "status"
+        )
+
+        if status == "recognized":
+
+            name = result.get(
+                "name",
+                "unknown",
+            )
+
+            confidence = result.get(
+                "confidence",
+                0.0,
+            )
+
+            self.current_user = name
+
+            print(
+                f"[groot] "
+                f"Recognized: {name} "
+                f"(confidence={confidence})"
+            )
+
+        elif status == "unknown":
+
+            if self.current_user != "unknown":
 
                 print(
-                    f"[main] User: {heard_clean}"
+                    "[groot] "
+                    "Face is not recognized."
                 )
 
-                # -----------------------------------------
-                # SELF-SPEECH PROTECTION
-                # -----------------------------------------
+            self.current_user = "unknown"
 
-                if self.is_recent_self_speech(
-                    heard
-                ):
-                    print(
-                        "[audio] Ignoring speech "
-                        "that matches GROOT's "
-                        "recent TTS output."
-                    )
+        elif status == "no_face":
 
+            print(
+                "[groot] No face detected."
+            )
+
+            self.current_user = "unknown"
+
+        else:
+
+            print(
+                "[groot] Face result:",
+                result,
+            )
+
+        return self.current_user
+
+    # ========================================================
+    # SPEAK
+    # ========================================================
+
+    async def speak(
+        self,
+        text: str,
+    ):
+
+        if not text:
+            return
+
+        # TTS is blocking, so run it outside
+        # the asyncio event loop.
+        await asyncio.to_thread(
+            self.audio.speak,
+            text,
+        )
+
+    # ========================================================
+    # LISTEN
+    # ========================================================
+
+    async def listen(self):
+
+        return await asyncio.to_thread(
+            self.audio.stt.listen_once
+        )
+
+    # ========================================================
+    # PROCESS ONE COMMAND
+    # ========================================================
+
+    async def process_command(
+        self,
+        text: str,
+    ):
+
+        text = text.strip()
+
+        if not text:
+            return
+
+        print()
+        print(
+            f"[groot] User: {text}"
+        )
+
+        # ----------------------------------------------------
+        # Ignore Groot's own voice
+        # ----------------------------------------------------
+
+        if (
+            self.audio.is_probably_self_speech(
+                text
+            )
+        ):
+
+            print(
+                "[groot] Ignoring "
+                "probable self-speech."
+            )
+
+            return
+
+        # ----------------------------------------------------
+        # Send to Windows brain
+        # ----------------------------------------------------
+
+        reply = await self.brain.send_text(
+            text,
+            speaker=self.current_user,
+        )
+
+        if not reply:
+            return
+
+        print(
+            f"[groot] Groot: {reply}"
+        )
+
+        # ----------------------------------------------------
+        # Speak
+        # ----------------------------------------------------
+
+        await self.speak(
+            reply
+        )
+
+        # ----------------------------------------------------
+        # Cooldown
+        # ----------------------------------------------------
+
+        await asyncio.sleep(
+            LISTEN_COOLDOWN
+        )
+
+    # ========================================================
+    # MAIN LOOP
+    # ========================================================
+
+    async def run(self):
+
+        await self.connect()
+
+        # ----------------------------------------------------
+        # Start camera
+        # ----------------------------------------------------
+
+        camera_started = (
+            await asyncio.to_thread(
+                self.camera.start
+            )
+        )
+
+        if not camera_started:
+
+            print(
+                "[groot] WARNING: "
+                "Camera could not start."
+            )
+
+            print(
+                "[groot] Continuing without "
+                "face recognition."
+            )
+
+        else:
+
+            # Initial face check
+            await self.identify_user(
+                force=True
+            )
+
+        # ----------------------------------------------------
+        # Welcome
+        # ----------------------------------------------------
+
+        if self.current_user != "unknown":
+
+            greeting = (
+                f"Hello {self.current_user}. "
+                "I'm Groot. How can I help?"
+            )
+
+        else:
+
+            greeting = (
+                "Hello. I'm Groot. "
+                "How can I help?"
+            )
+
+        await self.speak(
+            greeting
+        )
+
+        await asyncio.sleep(
+            LISTEN_COOLDOWN
+        )
+
+        print()
+        print(
+            "========================================"
+        )
+        print(
+            "              GROOT READY"
+        )
+        print(
+            "========================================"
+        )
+
+        print(
+            "Say something..."
+        )
+
+        # ====================================================
+        # LOOP
+        # ====================================================
+
+        try:
+
+            while self.running:
+
+                # --------------------------------------------
+                # Face recognition
+                # --------------------------------------------
+
+                if camera_started:
+
+                    await self.identify_user()
+
+                # --------------------------------------------
+                # Listen
+                # --------------------------------------------
+
+                text = await self.listen()
+
+                if not text:
                     continue
 
-                # -----------------------------------------
-                # EXIT COMMAND
-                # -----------------------------------------
+                # --------------------------------------------
+                # Exit commands
+                # --------------------------------------------
 
-                if is_exit_command(
-                    heard
+                normalized = (
+                    text.lower().strip()
+                )
+
+                if normalized in (
+                    "quit",
+                    "exit",
+                    "goodbye groot",
+                    "shutdown groot",
                 ):
-                    print(
-                        "[main] Exit command detected."
-                    )
 
-                    self.set_state(
-                        GrootState.SHUTTING_DOWN
+                    print(
+                        "[groot] Shutting down..."
                     )
 
                     await self.speak(
@@ -397,122 +460,62 @@ class Groot:
 
                     break
 
-                # -----------------------------------------
-                # COMMAND RATE LIMIT
-                # -----------------------------------------
+                # --------------------------------------------
+                # Process
+                # --------------------------------------------
 
-                now = time.monotonic()
-
-                if (
-                    now - self.last_command_at
-                    < COMMAND_COOLDOWN
-                ):
-                    print(
-                        "[main] Command ignored "
-                        "(cooldown)."
-                    )
-
-                    continue
-
-                self.last_command_at = now
-
-                # -----------------------------------------
-                # SEND TO BRAIN
-                # -----------------------------------------
-
-                reply = await self.ask_brain(
-                    heard
-                )
-
-                # -----------------------------------------
-                # SPEAK RESPONSE
-                # -----------------------------------------
-
-                await self.speak(
-                    reply
+                await self.process_command(
+                    text
                 )
 
         except KeyboardInterrupt:
-            print(
-                "\n[main] Interrupted by user."
-            )
 
-        except Exception as exc:
             print(
-                f"[main] Fatal error: {exc}"
+                "[groot] Interrupted."
             )
 
         finally:
+
             await self.shutdown()
 
-    # -----------------------------------------------------
-    # Shutdown
-    # -----------------------------------------------------
+    # ========================================================
+    # SHUTDOWN
+    # ========================================================
 
     async def shutdown(self):
-        """
-        Cleanly close the WebSocket.
-        """
-
-        self.set_state(
-            GrootState.SHUTTING_DOWN
-        )
-
-        try:
-            await self.brain.close()
-
-        except Exception as exc:
-            print(
-                f"[main] Brain close error: {exc}"
-            )
 
         print(
-            "[main] Shut down cleanly."
+            "[groot] Shutting down..."
+        )
+
+        self.running = False
+
+        # Camera
+        await asyncio.to_thread(
+            self.camera.stop
+        )
+
+        # WebSocket
+        await self.brain.close()
+
+        print(
+            "[groot] Goodbye."
         )
 
 
-# ---------------------------------------------------------
-# Entry point
-# ---------------------------------------------------------
-
-def parse_args():
-    parser = argparse.ArgumentParser(
-        description=(
-            "Run the Groot voice assistant."
-        )
-    )
-
-    parser.add_argument(
-        "--server",
-        required=True,
-        help=(
-            "IP address of the Windows brain "
-            "server, e.g. 192.168.1.13"
-        ),
-    )
-
-    parser.add_argument(
-        "--speaker",
-        default=DEFAULT_SPEAKER,
-        help=(
-            "Speaker identity sent to the brain "
-            f"(default: {DEFAULT_SPEAKER})"
-        ),
-    )
-
-    return parser.parse_args()
-
+# =============================================================
+# ENTRY POINT
+# =============================================================
 
 async def main():
-    args = parse_args()
 
-    groot = Groot(
-        server_ip=args.server,
-        speaker=args.speaker,
-    )
+    groot = Groot()
 
     await groot.run()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+
+    asyncio.run(
+        main()
+    )
