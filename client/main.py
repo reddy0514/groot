@@ -2,33 +2,42 @@
 Groot - Main Client
 
 Runs on:
-    Mac
+    Mac laptop
 
-Security model:
+Security:
+    1. Start camera
+    2. Verify Praneeth's face
+    3. Unlock Groot
+    4. Say "Welcome, Praneeth."
+    5. Start microphone
+    6. Continue listening without repeatedly checking the face
 
-    LOCKED
-       ↓
-    Camera verifies face
-       ↓
-    Praneeth recognized
-       ↓
-    Welcome message
-       ↓
-    LISTENING
-       ↓
-    Voice commands
-       ↓
-    Face disappears
-       ↓
-    LOCKED again
+Architecture:
 
-The microphone is NOT opened while Groot is locked.
+    Mac Camera
+        ↓
+    Face image
+        ↓
+    Windows Face Recognition
+        ↓
+    Praneeth verified
+        ↓
+    Microphone
+        ↓
+    Speech-to-Text
+        ↓
+    WebSocket
+        ↓
+    Windows Ollama
+        ↓
+    Response
+        ↓
+    macOS TTS
 """
 
 from __future__ import annotations
 
 import asyncio
-import time
 
 from audio import AudioSystem
 from camera import Camera
@@ -39,25 +48,26 @@ from ws_client import BrainClient
 # CONFIGURATION
 # ============================================================
 
+# Windows laptop IP address
 WINDOWS_IP = "192.168.1.13"
+
+# Groot WebSocket server port
 SERVER_PORT = 8765
 
+# Authorized user
 AUTHORIZED_USER = "Praneeth"
 
-# Face checking while locked.
-LOCKED_FACE_INTERVAL = 1.0
-
-# Face checking while authenticated.
-AUTHENTICATED_FACE_INTERVAL = 2.0
-
-# Number of consecutive successful recognitions
-# required before unlocking.
+# How many successful face recognitions are required
+# before Groot unlocks.
+#
+# 2 is useful because one bad camera frame should not
+# immediately unlock the system.
 REQUIRED_FACE_MATCHES = 2
 
-# Number of consecutive failed checks before locking again.
-REQUIRED_FACE_FAILURES = 3
+# Wait between face attempts while locked.
+FACE_CHECK_INTERVAL = 1.0
 
-# Delay after Groot finishes speaking.
+# Wait after Groot finishes speaking.
 LISTEN_COOLDOWN = 0.8
 
 
@@ -78,9 +88,9 @@ class Groot:
     def __init__(self):
 
         print()
-        print("=" * 55)
-        print("                    GROOT")
-        print("=" * 55)
+        print("=" * 60)
+        print("                     GROOT")
+        print("=" * 60)
         print()
 
         # ----------------------------------------------------
@@ -127,14 +137,11 @@ class Groot:
         self.current_user = "unknown"
 
         self.face_matches = 0
-        self.face_failures = 0
 
         self.running = True
 
-        self.last_face_check = 0.0
-
     # ========================================================
-    # CONNECT
+    # CONNECT TO WINDOWS
     # ========================================================
 
     async def connect(self):
@@ -143,17 +150,35 @@ class Groot:
             "[groot] Connecting to Windows brain..."
         )
 
-        await self.brain.connect()
+        try:
 
-        print(
-            "[groot] Brain connected."
-        )
+            await self.brain.connect()
+
+            print(
+                "[groot] Connected to Windows brain."
+            )
+
+            return True
+
+        except Exception as exc:
+
+            print(
+                "[groot] ERROR connecting to Windows:"
+            )
+
+            print(exc)
+
+            return False
 
     # ========================================================
-    # CAMERA
+    # START CAMERA
     # ========================================================
 
     async def start_camera(self):
+
+        print(
+            "[groot] Starting camera..."
+        )
 
         started = await asyncio.to_thread(
             self.camera.start
@@ -163,30 +188,39 @@ class Groot:
 
             print(
                 "[groot] ERROR: "
-                "Could not start camera."
+                "Camera could not be started."
             )
 
             return False
 
+        print(
+            "[groot] Camera ready."
+        )
+
         return True
 
     # ========================================================
-    # FACE CHECK
+    # CHECK FACE
     # ========================================================
 
     async def check_face(self):
 
         """
-        Capture one frame and ask Windows
-        who is in front of the camera.
+        Capture one camera frame and send it
+        to Windows for face recognition.
         """
 
-        image = await asyncio.to_thread(
+        image_b64 = await asyncio.to_thread(
             self.camera.capture_base64,
             75,
         )
 
-        if not image:
+        if not image_b64:
+
+            print(
+                "[security] "
+                "Could not capture camera frame."
+            )
 
             return {
                 "status": "camera_error"
@@ -196,7 +230,7 @@ class Groot:
 
             result = (
                 await self.brain.identify_face(
-                    image
+                    image_b64
                 )
             )
 
@@ -205,8 +239,8 @@ class Groot:
         except Exception as exc:
 
             print(
-                "[face] Recognition error:",
-                exc,
+                "[security] "
+                f"Face recognition error: {exc}"
             )
 
             return {
@@ -214,38 +248,45 @@ class Groot:
             }
 
     # ========================================================
-    # LOCKED FACE MONITOR
+    # VERIFY USER
     # ========================================================
 
-    async def wait_for_authorized_face(self):
+    async def verify_user(self):
 
         """
-        Groot stays here until Praneeth
-        is successfully recognized.
+        Groot remains LOCKED here.
 
-        IMPORTANT:
-        No microphone is opened here.
+        The microphone is NOT used.
+
+        It keeps checking the camera until the
+        authorized person is recognized.
         """
 
         print()
+        print("=" * 60)
+        print("                 🔒 GROOT LOCKED")
+        print("=" * 60)
+
+        print()
         print(
-            "🔒 GROOT LOCKED"
+            f"[security] Looking for "
+            f"{AUTHORIZED_USER}..."
         )
 
         print(
             "[security] "
-            "Waiting for Praneeth..."
+            "Microphone is OFF."
         )
 
         self.face_matches = 0
-        self.face_failures = 0
 
         while self.running:
 
             result = await self.check_face()
 
             status = result.get(
-                "status"
+                "status",
+                "unknown",
             )
 
             name = result.get(
@@ -254,7 +295,7 @@ class Groot:
             )
 
             # ------------------------------------------------
-            # Correct person
+            # PRANEETH FOUND
             # ------------------------------------------------
 
             if (
@@ -265,24 +306,46 @@ class Groot:
 
                 self.face_matches += 1
 
-                print(
-                    f"[security] "
-                    f"Praneeth detected "
-                    f"({self.face_matches}/"
-                    f"{REQUIRED_FACE_MATCHES})"
+                confidence = result.get(
+                    "confidence",
+                    None,
                 )
 
-                self.current_user = name
+                if confidence is not None:
+
+                    print(
+                        "[security] "
+                        f"{name} detected "
+                        f"(confidence="
+                        f"{confidence}) "
+                        f"[{self.face_matches}/"
+                        f"{REQUIRED_FACE_MATCHES}]"
+                    )
+
+                else:
+
+                    print(
+                        "[security] "
+                        f"{name} detected "
+                        f"[{self.face_matches}/"
+                        f"{REQUIRED_FACE_MATCHES}]"
+                    )
+
+                # --------------------------------------------
+                # Enough matching frames
+                # --------------------------------------------
 
                 if (
                     self.face_matches
                     >= REQUIRED_FACE_MATCHES
                 ):
 
+                    self.current_user = name
+
                     return True
 
             # ------------------------------------------------
-            # Wrong person
+            # SOMEONE ELSE
             # ------------------------------------------------
 
             elif status == "recognized":
@@ -291,31 +354,89 @@ class Groot:
 
                 print(
                     "[security] "
-                    f"Unauthorized person: "
+                    f"Unauthorized face detected: "
                     f"{name}"
                 )
 
+                print(
+                    "[security] "
+                    "Groot remains locked."
+                )
+
             # ------------------------------------------------
-            # Unknown / no face
+            # UNKNOWN
             # ------------------------------------------------
 
-            elif status in (
-                "unknown",
-                "no_face",
-            ):
+            elif status == "unknown":
 
                 self.face_matches = 0
 
+                print(
+                    "[security] "
+                    "Face not recognized."
+                )
+
             # ------------------------------------------------
-            # Error
+            # NO FACE
+            # ------------------------------------------------
+
+            elif status == "no_face":
+
+                self.face_matches = 0
+
+                print(
+                    "[security] "
+                    "No face detected."
+                )
+
+            # ------------------------------------------------
+            # NO DATABASE
+            # ------------------------------------------------
+
+            elif status == "no_known_faces":
+
+                self.face_matches = 0
+
+                print(
+                    "[security] "
+                    "No enrolled faces found "
+                    "on Windows server."
+                )
+
+                print(
+                    "[security] "
+                    "Enroll Praneeth first."
+                )
+
+            # ------------------------------------------------
+            # CAMERA ERROR
+            # ------------------------------------------------
+
+            elif status == "camera_error":
+
+                self.face_matches = 0
+
+                print(
+                    "[security] "
+                    "Camera error."
+                )
+
+            # ------------------------------------------------
+            # SERVER ERROR
             # ------------------------------------------------
 
             else:
 
                 self.face_matches = 0
 
+                print(
+                    "[security] "
+                    "Face result:",
+                    result,
+                )
+
             await asyncio.sleep(
-                LOCKED_FACE_INTERVAL
+                FACE_CHECK_INTERVAL
             )
 
         return False
@@ -326,21 +447,31 @@ class Groot:
 
     async def unlock(self):
 
+        """
+        Unlock Groot after successful face verification.
+
+        IMPORTANT:
+        From this point onward we DO NOT perform
+        another face check during this session.
+        """
+
         self.state = LISTENING
 
         self.current_user = AUTHORIZED_USER
 
-        self.face_failures = 0
-
-        self.face_matches = 0
-
         print()
-        print("=" * 55)
+        print("=" * 60)
         print(
-            f"🔓 AUTHENTICATED: "
-            f"{AUTHORIZED_USER}"
+            f"             🔓 VERIFIED"
         )
-        print("=" * 55)
+        print(
+            f"             {AUTHORIZED_USER}"
+        )
+        print("=" * 60)
+
+        # ----------------------------------------------------
+        # Welcome message
+        # ----------------------------------------------------
 
         await self.speak(
             f"Welcome, {AUTHORIZED_USER}."
@@ -352,90 +483,16 @@ class Groot:
 
         print()
         print(
-            "🎤 GROOT IS LISTENING"
+            "🎤 GROOT IS NOW LISTENING"
         )
-
-    # ========================================================
-    # AUTHENTICATED FACE CHECK
-    # ========================================================
-
-    async def verify_still_present(self):
-
-        """
-        Once authenticated, periodically check
-        that Praneeth is still in front of the camera.
-
-        If the face disappears repeatedly,
-        Groot locks itself again.
-        """
-
-        result = await self.check_face()
-
-        status = result.get(
-            "status"
-        )
-
-        name = result.get(
-            "name",
-            "unknown",
-        )
-
-        if (
-            status == "recognized"
-            and name.lower()
-            == AUTHORIZED_USER.lower()
-        ):
-
-            self.face_failures = 0
-
-            return True
-
-        self.face_failures += 1
 
         print(
-            "[security] "
-            f"Face verification failed "
-            f"({self.face_failures}/"
-            f"{REQUIRED_FACE_FAILURES})"
+            f"[security] "
+            f"Authenticated user: "
+            f"{self.current_user}"
         )
-
-        if (
-            self.face_failures
-            >= REQUIRED_FACE_FAILURES
-        ):
-
-            await self.lock()
-
-            return False
-
-        return True
-
-    # ========================================================
-    # LOCK
-    # ========================================================
-
-    async def lock(self):
-
-        if self.state == LOCKED:
-            return
 
         print()
-        print(
-            "🔒 GROOT LOCKED"
-        )
-
-        print(
-            "[security] "
-            "Authorized face no longer detected."
-        )
-
-        self.state = LOCKED
-
-        self.current_user = "unknown"
-
-        self.face_matches = 0
-
-        self.face_failures = 0
 
     # ========================================================
     # SPEAK
@@ -445,6 +502,11 @@ class Groot:
         self,
         text: str,
     ):
+
+        if not text:
+            return
+
+        text = str(text).strip()
 
         if not text:
             return
@@ -461,8 +523,10 @@ class Groot:
     async def listen(self):
 
         """
-        Microphone is opened only when
-        Groot is authenticated.
+        Listen for speech.
+
+        This function is ONLY called after
+        successful face authentication.
         """
 
         if self.state != LISTENING:
@@ -485,6 +549,11 @@ class Groot:
         if not text:
             return
 
+        text = text.strip()
+
+        if not text:
+            return
+
         # ----------------------------------------------------
         # SECURITY CHECK
         # ----------------------------------------------------
@@ -493,13 +562,14 @@ class Groot:
 
             print(
                 "[security] "
-                "Command rejected: Groot locked."
+                "Command rejected. "
+                "Groot is locked."
             )
 
             return
 
         # ----------------------------------------------------
-        # SELF SPEECH
+        # ANTI SELF-HEARING
         # ----------------------------------------------------
 
         if (
@@ -515,9 +585,13 @@ class Groot:
 
             return
 
+        # ----------------------------------------------------
+        # PRINT USER COMMAND
+        # ----------------------------------------------------
+
         print()
         print(
-            f"[user:{self.current_user}] "
+            f"[{self.current_user}] "
             f"{text}"
         )
 
@@ -525,26 +599,51 @@ class Groot:
         # SEND TO WINDOWS
         # ----------------------------------------------------
 
-        reply = await self.brain.send_text(
-            text,
-            speaker=self.current_user,
-        )
+        try:
 
-        if not reply:
+            reply = await self.brain.send_text(
+                text,
+                speaker=self.current_user,
+            )
+
+        except Exception as exc:
+
+            print(
+                "[brain] "
+                f"Communication error: {exc}"
+            )
 
             return
 
+        if not reply:
+
+            print(
+                "[brain] "
+                "No response received."
+            )
+
+            return
+
+        # ----------------------------------------------------
+        # RESPONSE
+        # ----------------------------------------------------
+
+        print()
         print(
-            f"[groot] {reply}"
+            f"[Groot] {reply}"
         )
 
         # ----------------------------------------------------
-        # TTS
+        # SPEAK
         # ----------------------------------------------------
 
         await self.speak(
             reply
         )
+
+        # ----------------------------------------------------
+        # COOLDOWN
+        # ----------------------------------------------------
 
         await asyncio.sleep(
             LISTEN_COOLDOWN
@@ -557,38 +656,29 @@ class Groot:
     async def listening_loop(self):
 
         """
-        Main authenticated loop.
+        Main voice loop.
 
-        The microphone is only used here.
+        NO FACE CHECKING HAPPENS HERE.
+
+        Face authentication already happened once
+        before this function was called.
         """
 
-        last_verified = 0.0
+        print()
+        print(
+            "--------------------------------------------"
+        )
+        print(
+            "              LISTENING MODE"
+        )
+        print(
+            "--------------------------------------------"
+        )
 
         while (
             self.running
             and self.state == LISTENING
         ):
-
-            now = time.monotonic()
-
-            # ----------------------------------------------
-            # Periodic face verification
-            # ----------------------------------------------
-
-            if (
-                now - last_verified
-                >= AUTHENTICATED_FACE_INTERVAL
-            ):
-
-                last_verified = now
-
-                still_present = (
-                    await self.verify_still_present()
-                )
-
-                if not still_present:
-
-                    return
 
             # ----------------------------------------------
             # Listen
@@ -596,17 +686,21 @@ class Groot:
 
             text = await self.listen()
 
+            # Nobody spoke
             if not text:
-
                 continue
 
             # ----------------------------------------------
-            # Exit command
+            # Normalize command
             # ----------------------------------------------
 
             command = (
                 text.lower().strip()
             )
+
+            # ----------------------------------------------
+            # Exit
+            # ----------------------------------------------
 
             if command in (
                 "quit",
@@ -615,16 +709,20 @@ class Groot:
                 "shutdown groot",
             ):
 
+                print(
+                    "[groot] Shutdown command received."
+                )
+
                 await self.speak(
                     "Goodbye."
                 )
 
                 self.running = False
 
-                return
+                break
 
             # ----------------------------------------------
-            # Process
+            # Process command
             # ----------------------------------------------
 
             await self.process_command(
@@ -632,19 +730,28 @@ class Groot:
             )
 
     # ========================================================
-    # MAIN SECURITY LOOP
+    # MAIN
     # ========================================================
 
     async def run(self):
 
         # ----------------------------------------------------
-        # Connect
+        # STEP 1
         # ----------------------------------------------------
 
-        await self.connect()
+        connected = await self.connect()
+
+        if not connected:
+
+            print(
+                "[groot] "
+                "Cannot connect to Windows brain."
+            )
+
+            return
 
         # ----------------------------------------------------
-        # Camera
+        # STEP 2
         # ----------------------------------------------------
 
         camera_started = (
@@ -654,63 +761,63 @@ class Groot:
         if not camera_started:
 
             print(
-                "[groot] Cannot operate without "
-                "the camera."
+                "[groot] "
+                "Camera is required for "
+                "authentication."
             )
+
+            await self.shutdown()
 
             return
 
+        # ----------------------------------------------------
+        # STEP 3
+        # ----------------------------------------------------
+        # FACE VERIFICATION
+        # ----------------------------------------------------
+
         print()
         print(
-            "[security] Camera verification "
-            "is required."
+            "[security] "
+            "Starting face verification..."
         )
 
-        # ====================================================
-        # SECURITY LOOP
-        # ====================================================
+        verified = (
+            await self.verify_user()
+        )
 
-        try:
-
-            while self.running:
-
-                # --------------------------------------------
-                # LOCKED
-                # --------------------------------------------
-
-                if self.state == LOCKED:
-
-                    authorized = (
-                        await self.wait_for_authorized_face()
-                    )
-
-                    if not authorized:
-
-                        continue
-
-                    # ----------------------------------------
-                    # Welcome
-                    # ----------------------------------------
-
-                    await self.unlock()
-
-                # --------------------------------------------
-                # LISTENING
-                # --------------------------------------------
-
-                if self.state == LISTENING:
-
-                    await self.listening_loop()
-
-        except KeyboardInterrupt:
+        if not verified:
 
             print(
-                "\n[groot] Interrupted."
+                "[security] "
+                "User could not be verified."
             )
 
-        finally:
-
             await self.shutdown()
+
+            return
+
+        # ----------------------------------------------------
+        # STEP 4
+        # ----------------------------------------------------
+        # UNLOCK
+        # ----------------------------------------------------
+
+        await self.unlock()
+
+        # ----------------------------------------------------
+        # STEP 5
+        # ----------------------------------------------------
+        # MICROPHONE
+        # ----------------------------------------------------
+
+        await self.listening_loop()
+
+        # ----------------------------------------------------
+        # STEP 6
+        # ----------------------------------------------------
+
+        await self.shutdown()
 
     # ========================================================
     # SHUTDOWN
@@ -718,17 +825,40 @@ class Groot:
 
     async def shutdown(self):
 
-        self.running = False
-
+        print()
         print(
             "[groot] Shutting down..."
         )
 
-        await asyncio.to_thread(
-            self.camera.stop
-        )
+        self.running = False
 
-        await self.brain.close()
+        # ----------------------------------------------------
+        # Camera
+        # ----------------------------------------------------
+
+        try:
+
+            await asyncio.to_thread(
+                self.camera.stop
+            )
+
+        except Exception:
+            pass
+
+        # ----------------------------------------------------
+        # WebSocket
+        # ----------------------------------------------------
+
+        try:
+
+            await self.brain.close()
+
+        except Exception:
+            pass
+
+        self.state = LOCKED
+
+        self.current_user = "unknown"
 
         print(
             "[groot] Shutdown complete."
