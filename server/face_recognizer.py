@@ -545,6 +545,21 @@ class FaceRecognizer:
 
         return name
 
+    # Words used elsewhere as status/sentinel values
+    # (e.g. in identify()'s result dict and in main.py's
+    # security branching). Enrolling a real person under one
+    # of these makes a recognized match indistinguishable
+    # from "not recognized" -- see enroll().
+    _RESERVED_NAMES = {
+        "unknown",
+        "no_face",
+        "error",
+        "no_known_faces",
+        "camera_error",
+        "invalid_image",
+        "encoding_failed",
+    }
+
     # ========================================================
     # DISTANCE -> SCORE
     # ========================================================
@@ -584,6 +599,13 @@ class FaceRecognizer:
         name = self._validate_name(
             name
         )
+
+        if name.lower() in self._RESERVED_NAMES:
+
+            raise ValueError(
+                f"'{name}' is a reserved word and "
+                "cannot be used as a person's name."
+            )
 
         frame = self._decode_image(
             image_b64
