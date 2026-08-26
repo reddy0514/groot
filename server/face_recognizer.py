@@ -15,12 +15,14 @@ Responsibilities:
     - Database persistence
     - Database backup
     - Person management
+    - Live recognition diagnostics
 
-The Mac client only needs to capture an image and send
-it as Base64 JPEG data.
+The Mac client captures images and sends Base64 JPEG data.
 
-The Windows server performs the actual face recognition.
+The Windows server performs face recognition.
 """
+
+from __future__ import annotations
 
 import base64
 import os
@@ -55,12 +57,20 @@ from config import (
 
 class FaceRecognizer:
 
+    # ========================================================
+    # INITIALIZATION
+    # ========================================================
+
     def __init__(
         self,
         encodings_path: Path = ENCODINGS_PATH,
         tolerance: float = FACE_TOLERANCE,
     ):
-        self.encodings_path = Path(encodings_path)
+
+        self.encodings_path = Path(
+            encodings_path
+        )
+
         self.tolerance = tolerance
 
         self.known_encodings: List[np.ndarray] = []
@@ -68,38 +78,47 @@ class FaceRecognizer:
 
         self._lock = threading.RLock()
 
-        # Cache
+        # Recognition cache
         self._last_recognition = None
         self._last_recognition_time = 0.0
 
+        # Make sure directories exist
         self.encodings_path.parent.mkdir(
             parents=True,
             exist_ok=True,
         )
 
+        # Load database
         self._load()
 
     # ========================================================
-    # DATABASE
+    # DATABASE LOAD
     # ========================================================
 
     def _load(self):
-        """
-        Load known face encodings from disk.
-        """
 
         if not self.encodings_path.exists():
-            print("[face] No face database found.")
-            print("[face] Waiting for enrollment.")
+
+            print(
+                "[face] No face database found."
+            )
+
+            print(
+                "[face] Waiting for enrollment."
+            )
+
             return
 
         try:
+
             with open(
                 self.encodings_path,
                 "rb",
             ) as file:
 
-                data = pickle.load(file)
+                data = pickle.load(
+                    file
+                )
 
             encodings = data.get(
                 "encodings",
@@ -112,10 +131,12 @@ class FaceRecognizer:
             )
 
             if len(encodings) != len(names):
+
                 print(
                     "[face] ERROR: "
                     "Database is inconsistent."
                 )
+
                 return
 
             self.known_encodings = encodings
@@ -132,23 +153,23 @@ class FaceRecognizer:
             )
 
             if people:
+
                 print(
                     f"[face] People: {people}"
                 )
 
         except Exception as exc:
+
             print(
-                f"[face] Failed to load database: "
+                "[face] Failed to load database: "
                 f"{exc}"
             )
 
-    def _save(self):
-        """
-        Atomically save database.
+    # ========================================================
+    # DATABASE SAVE
+    # ========================================================
 
-        Prevents corruption if the program crashes
-        during writing.
-        """
+    def _save(self):
 
         self.encodings_path.parent.mkdir(
             parents=True,
@@ -192,28 +213,39 @@ class FaceRecognizer:
         except Exception:
 
             try:
+
                 os.close(fd)
+
             except Exception:
+
                 pass
 
             raise
 
         finally:
 
-            temp_file = Path(temp_path)
+            temp_file = Path(
+                temp_path
+            )
 
             if temp_file.exists():
+
                 try:
+
                     temp_file.unlink()
+
                 except Exception:
+
                     pass
 
+    # ========================================================
+    # BACKUP
+    # ========================================================
+
     def _backup(self):
-        """
-        Create a backup before modifying the database.
-        """
 
         if not self.encodings_path.exists():
+
             return
 
         try:
@@ -262,10 +294,12 @@ class FaceRecognizer:
         try:
 
             if not image_b64:
+
                 return None
 
-            # Supports:
+            # Support:
             # data:image/jpeg;base64,...
+
             if "," in image_b64:
 
                 image_b64 = image_b64.split(
@@ -281,6 +315,7 @@ class FaceRecognizer:
             )
 
             if not image_bytes:
+
                 return None
 
             array = np.frombuffer(
@@ -298,7 +333,7 @@ class FaceRecognizer:
         except Exception as exc:
 
             print(
-                f"[face] Image decode failed: "
+                "[face] Image decode failed: "
                 f"{exc}"
             )
 
@@ -358,12 +393,15 @@ class FaceRecognizer:
         reason = "ok"
 
         if not valid_size:
+
             reason = "image_too_small"
 
         elif not valid_blur:
+
             reason = "image_too_blurry"
 
         elif not valid_brightness:
+
             reason = "bad_lighting"
 
         return {
@@ -389,9 +427,6 @@ class FaceRecognizer:
     def _find_faces(
         frame: np.ndarray,
     ):
-        """
-        Detect faces and generate encodings.
-        """
 
         rgb = cv2.cvtColor(
             frame,
@@ -410,6 +445,10 @@ class FaceRecognizer:
 
         return locations, encodings
 
+    # ========================================================
+    # FACE AREA
+    # ========================================================
+
     @staticmethod
     def _face_area(
         location,
@@ -425,6 +464,10 @@ class FaceRecognizer:
             width * height,
         )
 
+    # ========================================================
+    # FACE DIMENSIONS
+    # ========================================================
+
     @staticmethod
     def _face_dimensions(
         location,
@@ -438,7 +481,7 @@ class FaceRecognizer:
         )
 
     # ========================================================
-    # PERSON HELPERS
+    # COUNT PERSON SAMPLES
     # ========================================================
 
     def _count_for(
@@ -452,6 +495,10 @@ class FaceRecognizer:
             if current_name == name
         )
 
+    # ========================================================
+    # NAME VALIDATION
+    # ========================================================
+
     @staticmethod
     def _validate_name(
         name: str,
@@ -461,6 +508,7 @@ class FaceRecognizer:
             name,
             str,
         ):
+
             raise ValueError(
                 "Name must be a string."
             )
@@ -468,11 +516,13 @@ class FaceRecognizer:
         name = name.strip()
 
         if not name:
+
             raise ValueError(
                 "Name cannot be empty."
             )
 
         if len(name) > 50:
+
             raise ValueError(
                 "Name is too long."
             )
@@ -488,6 +538,7 @@ class FaceRecognizer:
             char not in allowed
             for char in name
         ):
+
             raise ValueError(
                 "Name contains unsupported characters."
             )
@@ -495,7 +546,7 @@ class FaceRecognizer:
         return name
 
     # ========================================================
-    # CONFIDENCE
+    # DISTANCE -> SCORE
     # ========================================================
 
     @staticmethod
@@ -503,7 +554,7 @@ class FaceRecognizer:
         distance: float,
     ) -> float:
         """
-        Convert face distance to a similarity score.
+        Similarity score.
 
         This is NOT a calibrated probability.
         """
@@ -529,9 +580,6 @@ class FaceRecognizer:
         name: str,
         image_b64: str,
     ) -> Dict[str, Any]:
-        """
-        Enroll one face sample.
-        """
 
         name = self._validate_name(
             name
@@ -585,6 +633,7 @@ class FaceRecognizer:
             }
 
         # Enrollment requires exactly one face.
+
         if len(locations) > 1:
 
             return {
@@ -654,9 +703,7 @@ class FaceRecognizer:
                     "samples": current_count,
                 }
 
-            # ----------------------------------------------
             # Duplicate detection
-            # ----------------------------------------------
 
             if self.known_encodings:
 
@@ -704,10 +751,6 @@ class FaceRecognizer:
                         "samples": current_count,
                     }
 
-            # ----------------------------------------------
-            # Save
-            # ----------------------------------------------
-
             self._backup()
 
             self.known_encodings.append(
@@ -747,9 +790,21 @@ class FaceRecognizer:
     ) -> Dict[str, Any]:
         """
         Identify the largest face.
+
+        IMPORTANT:
+        This version prints detailed diagnostics
+        for every live recognition attempt.
         """
 
+        # ----------------------------------------------------
+        # No database
+        # ----------------------------------------------------
+
         if not self.known_encodings:
+
+            print(
+                "[face] No known encodings."
+            )
 
             return {
                 "success": False,
@@ -758,22 +813,9 @@ class FaceRecognizer:
                 "confidence": 0.0,
             }
 
-        # ----------------------------------------------
-        # Cache
-        # ----------------------------------------------
-
-        now = time.time()
-
-        if (
-            self._last_recognition is not None
-            and (
-                now
-                - self._last_recognition_time
-            )
-            < RECOGNITION_CACHE_SECONDS
-        ):
-
-            return self._last_recognition
+        # ----------------------------------------------------
+        # Decode
+        # ----------------------------------------------------
 
         frame = self._decode_image(
             image_b64
@@ -781,12 +823,39 @@ class FaceRecognizer:
 
         if frame is None:
 
+            print(
+                "[face] Live frame decode failed."
+            )
+
             return {
                 "success": False,
                 "status": "invalid_image",
                 "name": "unknown",
                 "confidence": 0.0,
             }
+
+        # ----------------------------------------------------
+        # Image quality
+        # ----------------------------------------------------
+
+        quality = self._image_quality(
+            frame
+        )
+
+        if not quality["valid"]:
+
+            print(
+                "[face] LIVE IMAGE QUALITY -> "
+                f"reason={quality['reason']}, "
+                f"size={quality['width']}x"
+                f"{quality['height']}, "
+                f"blur={quality['blur_score']}, "
+                f"brightness={quality['brightness']}"
+            )
+
+        # ----------------------------------------------------
+        # Detect faces
+        # ----------------------------------------------------
 
         locations, encodings = (
             self._find_faces(frame)
@@ -799,6 +868,8 @@ class FaceRecognizer:
                 "status": "no_face",
                 "name": "no_face",
                 "confidence": 0.0,
+                "distance": None,
+                "margin": None,
             }
 
             self._update_cache(
@@ -814,6 +885,8 @@ class FaceRecognizer:
                 "status": "encoding_failed",
                 "name": "unknown",
                 "confidence": 0.0,
+                "distance": None,
+                "margin": None,
             }
 
             self._update_cache(
@@ -822,9 +895,9 @@ class FaceRecognizer:
 
             return result
 
-        # ----------------------------------------------
+        # ----------------------------------------------------
         # Select largest face
-        # ----------------------------------------------
+        # ----------------------------------------------------
 
         areas = [
             self._face_area(location)
@@ -839,9 +912,15 @@ class FaceRecognizer:
             largest_idx
         ]
 
-        # ----------------------------------------------
-        # Compare
-        # ----------------------------------------------
+        face_width, face_height = (
+            self._face_dimensions(
+                locations[largest_idx]
+            )
+        )
+
+        # ----------------------------------------------------
+        # Compare with database
+        # ----------------------------------------------------
 
         with self._lock:
 
@@ -872,7 +951,11 @@ class FaceRecognizer:
                 best_idx
             ]
 
+            # Second-best match
+
             second_distance = None
+
+            second_name = None
 
             if len(
                 sorted_indices
@@ -888,9 +971,23 @@ class FaceRecognizer:
                     ]
                 )
 
+                second_name = (
+                    self.known_names[
+                        second_idx
+                    ]
+                )
+
+        # ----------------------------------------------------
+        # Confidence
+        # ----------------------------------------------------
+
         score = self._distance_to_score(
             best_distance
         )
+
+        # ----------------------------------------------------
+        # Margin
+        # ----------------------------------------------------
 
         if second_distance is not None:
 
@@ -903,11 +1000,113 @@ class FaceRecognizer:
 
             margin = 1.0
 
-        recognized = (
+        # ----------------------------------------------------
+        # DETAILED DEBUG
+        # ----------------------------------------------------
+
+        print()
+        print(
+            "--------------------------------------------------"
+        )
+
+        print(
+            "[face] LIVE MATCH"
+        )
+
+        print(
+            f"[face] best_name      = {best_name}"
+        )
+
+        print(
+            f"[face] distance       = "
+            f"{best_distance:.4f}"
+        )
+
+        print(
+            f"[face] confidence     = "
+            f"{score:.3f}"
+        )
+
+        print(
+            f"[face] tolerance      = "
+            f"{self.tolerance:.3f}"
+        )
+
+        print(
+            f"[face] margin         = "
+            f"{margin:.4f}"
+        )
+
+        if second_distance is not None:
+
+            print(
+                f"[face] second_name    = "
+                f"{second_name}"
+            )
+
+            print(
+                f"[face] second_distance= "
+                f"{second_distance:.4f}"
+            )
+
+        print(
+            f"[face] face_size      = "
+            f"{face_width}x{face_height}"
+        )
+
+        print(
+            f"[face] image_size     = "
+            f"{quality['width']}x"
+            f"{quality['height']}"
+        )
+
+        print(
+            f"[face] blur_score     = "
+            f"{quality['blur_score']}"
+        )
+
+        print(
+            f"[face] brightness     = "
+            f"{quality['brightness']}"
+        )
+
+        print(
+            "--------------------------------------------------"
+        )
+
+        # ----------------------------------------------------
+        # Recognition decision
+        # ----------------------------------------------------
+
+        distance_ok = (
             best_distance
             <= self.tolerance
-            and margin >= 0.03
         )
+
+        margin_ok = (
+            margin >= 0.03
+        )
+
+        recognized = (
+            distance_ok
+            and margin_ok
+        )
+
+        print(
+            f"[face] distance_ok = {distance_ok}"
+        )
+
+        print(
+            f"[face] margin_ok   = {margin_ok}"
+        )
+
+        print(
+            f"[face] recognized  = {recognized}"
+        )
+
+        # ----------------------------------------------------
+        # Recognized
+        # ----------------------------------------------------
 
         if recognized:
 
@@ -928,6 +1127,10 @@ class FaceRecognizer:
                     4,
                 ),
             }
+
+        # ----------------------------------------------------
+        # Unknown
+        # ----------------------------------------------------
 
         else:
 
@@ -955,6 +1158,10 @@ class FaceRecognizer:
 
         return result
 
+    # ========================================================
+    # CACHE
+    # ========================================================
+
     def _update_cache(
         self,
         result: Dict[str, Any],
@@ -967,15 +1174,12 @@ class FaceRecognizer:
         )
 
     # ========================================================
-    # PEOPLE MANAGEMENT
+    # LIST PEOPLE
     # ========================================================
 
     def list_people(
         self,
     ) -> List[Dict[str, Any]]:
-        """
-        List enrolled people.
-        """
 
         with self._lock:
 
@@ -1001,14 +1205,14 @@ class FaceRecognizer:
                 )
             ]
 
+    # ========================================================
+    # REMOVE PERSON
+    # ========================================================
+
     def remove_person(
         self,
         name: str,
     ) -> bool:
-        """
-        Remove all samples belonging
-        to a person.
-        """
 
         name = self._validate_name(
             name
@@ -1017,6 +1221,7 @@ class FaceRecognizer:
         with self._lock:
 
             if name not in self.known_names:
+
                 return False
 
             self._backup()
@@ -1059,12 +1264,13 @@ class FaceRecognizer:
 
         return True
 
+    # ========================================================
+    # CLEAR DATABASE
+    # ========================================================
+
     def clear_database(
         self,
     ):
-        """
-        Delete all enrolled faces.
-        """
 
         with self._lock:
 

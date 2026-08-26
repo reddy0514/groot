@@ -5,73 +5,207 @@ Runs on:
     Windows laptop
 
 Responsibilities:
-    - WebSocket communication with Mac client
+    - FastAPI
+    - WebSocket
     - Face recognition
-    - Face enrollment
-    - Ollama communication
-    - Groot assistant responses
+    - Ollama
+    - Action planning
+
+IMPORTANT:
+
+Windows does NOT perform Mac actions.
+
+Windows only decides what the Mac should do.
+
+The Mac receives action_request messages
+and executes them locally.
 """
+
+from __future__ import annotations
 
 import asyncio
 import json
 import time
 import traceback
+import uuid
 from datetime import datetime, timezone
 
 import requests
 
 from fastapi import (
     FastAPI,
-    HTTPException,
     WebSocket,
     WebSocketDisconnect,
 )
 
-from pydantic import BaseModel
-
-from config import (
-    HOST,
-    OLLAMA_MODEL,
-    OLLAMA_URL,
-    PORT,
-    SYSTEM_PROMPT,
-)
-
-# IMPORTANT:
-# This import belongs in app.py.
-# Do NOT put this import inside face_recognizer.py.
 from face_recognizer import FaceRecognizer
 
 
 # ============================================================
-# APP
+# FASTAPI
 # ============================================================
 
 app = FastAPI(
     title="Groot - Brain Server",
-    description="Local AI assistant backend",
     version="2.0.0",
 )
 
 
 # ============================================================
-# SERVICES
+# CONFIGURATION
 # ============================================================
 
-face_service = FaceRecognizer()
+OLLAMA_URL = (
+    "http://localhost:11434/api/chat"
+)
+
+OLLAMA_MODEL = "llama3.2:3b"
 
 
 # ============================================================
-# REQUEST MODELS
+# GENERAL GROOT PROMPT
 # ============================================================
 
-class FaceEnrollRequest(BaseModel):
-    name: str
-    image: str
+SYSTEM_PROMPT = """
+You are Groot, a helpful local personal AI assistant.
+
+The user is speaking to you through a MacBook.
+
+Keep normal spoken responses short, usually 2-4 sentences.
+
+You can also control the user's MacBook.
+
+When the user asks you to perform a computer action,
+return a JSON action plan.
+
+When the user is simply asking a question,
+return a normal JSON chat response.
+
+You MUST return valid JSON only.
+
+Use exactly one of these formats.
+
+NORMAL CHAT:
+
+{
+  "type": "chat",
+  "response": "your short spoken response"
+}
+
+ACTION:
+
+{
+  "type": "actions",
+  "response": "short spoken response after the action",
+  "actions": [
+    {
+      "type": "open_app",
+      "app": "TextEdit"
+    }
+  ]
+}
+
+AVAILABLE ACTIONS:
+
+1. open_app
+
+{
+  "type": "open_app",
+  "app": "TextEdit"
+}
+
+2. open_app_and_type
+
+{
+  "type": "open_app_and_type",
+  "app": "TextEdit",
+  "text": "Hello Groot"
+}
+
+3. open_textedit_and_type
+
+{
+  "type": "open_textedit_and_type",
+  "text": "Hello Groot"
+}
+
+4. type_text
+
+{
+  "type": "type_text",
+  "text": "Hello Groot"
+}
+
+5. press_key
+
+{
+  "type": "press_key",
+  "key": "enter"
+}
+
+6. hotkey
+
+{
+  "type": "hotkey",
+  "keys": ["command", "s"]
+}
+
+7. open_url
+
+{
+  "type": "open_url",
+  "url": "https://example.com"
+}
+
+8. search_web
+
+{
+  "type": "search_web",
+  "query": "Python FastAPI tutorial"
+}
+
+9. screenshot
+
+{
+  "type": "screenshot",
+  "path": "~/Desktop/groot_screenshot.png"
+}
+
+10. wait
+
+{
+  "type": "wait",
+  "seconds": 2
+}
+
+IMPORTANT RULES:
+
+- Never invent an action type.
+- Never use shell commands.
+- Never use terminal commands.
+- Never use arbitrary Python.
+- Never execute destructive actions.
+- Use only the available actions.
+- If the user asks for something that cannot be performed,
+  return a chat response explaining that.
+- For writing text, preserve the user's requested text exactly.
+- If the user says "notepad" on macOS, use TextEdit.
+- If the user asks to open VS Code, use "Visual Studio Code".
+"""
 
 
-class FaceIdentifyRequest(BaseModel):
-    image: str
+# ============================================================
+# FACE RECOGNIZER
+# ============================================================
+
+face_recognizer = FaceRecognizer()
+
+
+# ============================================================
+# PENDING ACTION REQUESTS
+# ============================================================
+
+pending_action_results = {}
 
 
 # ============================================================
@@ -80,41 +214,12 @@ class FaceIdentifyRequest(BaseModel):
 
 def ask_ollama(
     user_text: str,
-    user_name: str = "User",
-) -> str:
-    """
-    Send a chat request to Ollama.
-    """
-
-    if user_name not in (
-        "unknown",
-        "no_face",
-        "User",
-    ):
-
-        identity_context = (
-            f"The person speaking to you is "
-            f"{user_name}. "
-            "Address them naturally when "
-            "appropriate."
-        )
-
-    else:
-
-        identity_context = (
-            "The identity of the person "
-            "speaking is unknown. "
-            "Do not guess their name."
-        )
+) -> dict:
 
     messages = [
         {
             "role": "system",
-            "content": (
-                SYSTEM_PROMPT
-                + "\n"
-                + identity_context
-            ),
+            "content": SYSTEM_PROMPT,
         },
         {
             "role": "user",
@@ -128,13 +233,14 @@ def ask_ollama(
             "model": OLLAMA_MODEL,
             "messages": messages,
             "stream": False,
-
-            # Keep model loaded in RAM
             "keep_alive": "30m",
 
-            # Keep spoken answers short
+            # Ask Ollama for JSON.
+            "format": "json",
+
             "options": {
-                "num_predict": 120,
+                "num_predict": 300,
+                "temperature": 0.1,
             },
         },
         timeout=120,
@@ -144,141 +250,349 @@ def ask_ollama(
 
     data = response.json()
 
-    return data[
-        "message"
-    ][
-        "content"
-    ].strip()
+    content = (
+        data["message"]["content"]
+        .strip()
+    )
+
+    print(
+        "[ollama] Raw:",
+        content,
+    )
+
+    try:
+
+        parsed = json.loads(
+            content
+        )
+
+    except json.JSONDecodeError:
+
+        print(
+            "[ollama] Invalid JSON."
+        )
+
+        return {
+            "type": "chat",
+            "response": content,
+        }
+
+    if not isinstance(
+        parsed,
+        dict,
+    ):
+
+        return {
+            "type": "chat",
+            "response": str(parsed),
+        }
+
+    return parsed
 
 
 # ============================================================
-# BASIC ROUTES
+# HEALTH
 # ============================================================
-
-@app.get("/")
-def root():
-
-    return {
-        "name": "Groot",
-        "status": "running",
-        "version": "2.0.0",
-        "model": OLLAMA_MODEL,
-    }
-
 
 @app.get("/health")
 def health():
 
     return {
         "status": "ok",
+        "service": "groot-brain",
         "time": datetime.now(
             timezone.utc
         ).isoformat(),
         "ollama_model": OLLAMA_MODEL,
-        "face_system": (
-            face_service.status()
-        ),
     }
 
 
 # ============================================================
-# FACE API
+# FACE RECOGNITION
 # ============================================================
 
-@app.get("/face/status")
-def face_status():
-
-    return face_service.status()
-
-
-@app.get("/face/people")
-def face_people():
-
-    return {
-        "people": (
-            face_service.list_people()
-        )
-    }
-
-
-@app.post("/face/enroll")
-def enroll_face(
-    request: FaceEnrollRequest,
-):
-
-    try:
-
-        result = face_service.enroll(
-            request.name,
-            request.image,
-        )
-
-        return result
-
-    except ValueError as exc:
-
-        raise HTTPException(
-            status_code=400,
-            detail=str(exc),
-        )
-
-
-@app.post("/face/identify")
 def identify_face(
-    request: FaceIdentifyRequest,
-):
+    image_b64: str,
+) -> dict:
 
-    return face_service.identify(
-        request.image
+    name = face_recognizer.identify(
+        image_b64
     )
 
+    if name == "no_face":
 
-@app.delete("/face/person/{name}")
-def remove_person(
-    name: str,
+        return {
+            "type": "face_result",
+            "status": "no_face",
+            "name": "unknown",
+        }
+
+    if name == "unknown":
+
+        return {
+            "type": "face_result",
+            "status": "unknown",
+            "name": "unknown",
+        }
+
+    return {
+        "type": "face_result",
+        "status": "recognized",
+        "name": name,
+    }
+
+
+# ============================================================
+# WAIT FOR ACTION RESULT
+# ============================================================
+
+async def wait_for_action_result(
+    websocket: WebSocket,
+    request_id: str,
+    timeout: float = 60.0,
 ):
+
+    start = time.monotonic()
+
+    while (
+        time.monotonic() - start
+        < timeout
+    ):
+
+        if request_id in pending_action_results:
+
+            return pending_action_results.pop(
+                request_id
+            )
+
+        await asyncio.sleep(
+            0.05
+        )
+
+    return None
+
+
+# ============================================================
+# HANDLE USER COMMAND
+# ============================================================
+
+async def handle_user_text(
+    websocket: WebSocket,
+    user_text: str,
+):
+
+    print()
+    print(
+        f"[server] received -> "
+        f"{user_text}"
+    )
 
     try:
 
-        removed = (
-            face_service.remove_person(
-                name
-            )
+        t0 = time.time()
+
+        plan = await asyncio.to_thread(
+            ask_ollama,
+            user_text,
         )
 
-        if not removed:
+        elapsed = (
+            time.time() - t0
+        )
 
-            raise HTTPException(
-                status_code=404,
-                detail=(
-                    f"Person '{name}' "
-                    "not found."
+        print(
+            f"[server] Ollama took "
+            f"{elapsed:.2f}s"
+        )
+
+        print(
+            "[server] Plan:",
+            plan,
+        )
+
+        plan_type = plan.get(
+            "type",
+            "chat",
+        )
+
+        # ====================================================
+        # NORMAL CHAT
+        # ====================================================
+
+        if plan_type == "chat":
+
+            reply = plan.get(
+                "response",
+                "I'm here.",
+            )
+
+            await websocket.send_text(
+                json.dumps({
+                    "type": "assistant_text",
+                    "text": str(reply),
+                })
+            )
+
+            return
+
+        # ====================================================
+        # ACTIONS
+        # ====================================================
+
+        if plan_type == "actions":
+
+            actions = plan.get(
+                "actions",
+                [],
+            )
+
+            if not isinstance(
+                actions,
+                list,
+            ):
+
+                await websocket.send_text(
+                    json.dumps({
+                        "type": "assistant_text",
+                        "text": (
+                            "I couldn't understand "
+                            "that action."
+                        ),
+                    })
+                )
+
+                return
+
+            # ------------------------------------------------
+            # Generate request ID
+            # ------------------------------------------------
+
+            request_id = str(
+                uuid.uuid4()
+            )
+
+            print(
+                "[server] Sending action request:",
+                request_id,
+            )
+
+            # ------------------------------------------------
+            # Send actions to Mac
+            # ------------------------------------------------
+
+            await websocket.send_text(
+                json.dumps({
+                    "type": "action_request",
+                    "request_id": request_id,
+                    "actions": actions,
+                })
+            )
+
+            # ------------------------------------------------
+            # Wait for Mac
+            # ------------------------------------------------
+
+            results = (
+                await wait_for_action_result(
+                    websocket,
+                    request_id,
+                )
+            )
+
+            if results is None:
+
+                await websocket.send_text(
+                    json.dumps({
+                        "type": "assistant_text",
+                        "text": (
+                            "The Mac action "
+                            "timed out."
+                        ),
+                    })
+                )
+
+                return
+
+            print(
+                "[server] Action results:",
+                results,
+            )
+
+            # ------------------------------------------------
+            # Tell Groot what happened
+            # ------------------------------------------------
+
+            successful = all(
+                item.get(
+                    "success",
+                    False,
+                )
+                for item in results
+                if isinstance(
+                    item,
+                    dict,
+                )
+            )
+
+            response_text = plan.get(
+                "response",
+                "Done.",
+            )
+
+            if not successful:
+
+                response_text = (
+                    "I couldn't complete "
+                    "that action."
+                )
+
+            await websocket.send_text(
+                json.dumps({
+                    "type": "assistant_text",
+                    "text": str(
+                        response_text
+                    ),
+                })
+            )
+
+            return
+
+        # ====================================================
+        # UNKNOWN PLAN
+        # ====================================================
+
+        await websocket.send_text(
+            json.dumps({
+                "type": "assistant_text",
+                "text": (
+                    "I didn't understand "
+                    "that request."
                 ),
-            )
-
-        return {
-            "success": True,
-            "status": "removed",
-            "name": name,
-        }
-
-    except ValueError as exc:
-
-        raise HTTPException(
-            status_code=400,
-            detail=str(exc),
+            })
         )
 
+    except Exception:
 
-@app.delete("/face/clear")
-def clear_faces():
+        print(
+            "[server] ERROR handling message:"
+        )
 
-    face_service.clear_database()
+        traceback.print_exc()
 
-    return {
-        "success": True,
-        "status": "database_cleared",
-    }
+        try:
+
+            await websocket.send_text(
+                json.dumps({
+                    "type": "assistant_text",
+                    "text": (
+                        "Sorry, I ran into "
+                        "an error processing that."
+                    ),
+                })
+            )
+
+        except Exception:
+            pass
 
 
 # ============================================================
@@ -293,11 +607,8 @@ async def websocket_endpoint(
     await websocket.accept()
 
     print(
-        "[server] client connected"
+        "[server] Mac client connected."
     )
-
-    # Identity for this connection
-    current_user = "unknown"
 
     try:
 
@@ -307,223 +618,45 @@ async def websocket_endpoint(
                 await websocket.receive_text()
             )
 
-            # ------------------------------------------------
-            # JSON
-            # ------------------------------------------------
+            msg = json.loads(
+                raw
+            )
 
-            try:
-
-                message = json.loads(
-                    raw
-                )
-
-            except json.JSONDecodeError:
-
-                await websocket.send_text(
-                    json.dumps(
-                        {
-                            "type": "error",
-                            "message": (
-                                "Invalid JSON."
-                            ),
-                        }
-                    )
-                )
-
-                continue
-
-            message_type = (
-                message.get("type")
+            message_type = msg.get(
+                "type"
             )
 
             # =================================================
-            # FACE IDENTIFICATION
+            # FACE
             # =================================================
 
-            if (
-                message_type
-                == "face_identify"
-            ):
+            if message_type == "face_identify":
 
-                image = message.get(
+                image_b64 = msg.get(
                     "image",
                     "",
                 )
 
-                if not image:
+                if not image_b64:
 
                     await websocket.send_text(
-                        json.dumps(
-                            {
-                                "type": "error",
-                                "message": (
-                                    "Face image "
-                                    "is required."
-                                ),
-                            }
-                        )
+                        json.dumps({
+                            "type": "face_result",
+                            "status": "error",
+                            "name": "unknown",
+                        })
                     )
 
                     continue
 
-                try:
-
-                    start = time.time()
-
-                    result = (
-                        await asyncio.to_thread(
-                            face_service.identify,
-                            image,
-                        )
-                    )
-
-                    elapsed = (
-                        time.time()
-                        - start
-                    )
-
-                    print(
-                        f"[face] Recognition "
-                        f"took {elapsed:.2f}s "
-                        f"-> "
-                        f"{result.get('name')}"
-                    )
-
-                    # Update current identity
-                    if (
-                        result["status"]
-                        == "recognized"
-                    ):
-
-                        current_user = (
-                            result["name"]
-                        )
-
-                    elif (
-                        result["status"]
-                        in (
-                            "unknown",
-                            "no_face",
-                        )
-                    ):
-
-                        current_user = (
-                            result["status"]
-                        )
-
-                    await websocket.send_text(
-                        json.dumps(
-                            {
-                                "type": (
-                                    "face_result"
-                                ),
-                                **result,
-                            }
-                        )
-                    )
-
-                except Exception:
-
-                    print(
-                        "[server] "
-                        "FACE ERROR:"
-                    )
-
-                    traceback.print_exc()
-
-                    await websocket.send_text(
-                        json.dumps(
-                            {
-                                "type": "error",
-                                "message": (
-                                    "Face "
-                                    "recognition "
-                                    "failed."
-                                ),
-                            }
-                        )
-                    )
-
-                continue
-
-            # =================================================
-            # FACE ENROLLMENT
-            # =================================================
-
-            if (
-                message_type
-                == "face_enroll"
-            ):
-
-                name = message.get(
-                    "name",
-                    "",
-                ).strip()
-
-                image = message.get(
-                    "image",
-                    "",
+                result = await asyncio.to_thread(
+                    identify_face,
+                    image_b64,
                 )
 
-                if not name or not image:
-
-                    await websocket.send_text(
-                        json.dumps(
-                            {
-                                "type": "error",
-                                "message": (
-                                    "Name and "
-                                    "image are "
-                                    "required."
-                                ),
-                            }
-                        )
-                    )
-
-                    continue
-
-                try:
-
-                    result = (
-                        await asyncio.to_thread(
-                            face_service.enroll,
-                            name,
-                            image,
-                        )
-                    )
-
-                    await websocket.send_text(
-                        json.dumps(
-                            {
-                                "type": (
-                                    "face_enroll_result"
-                                ),
-                                **result,
-                            }
-                        )
-                    )
-
-                except Exception:
-
-                    print(
-                        "[server] "
-                        "ENROLLMENT ERROR:"
-                    )
-
-                    traceback.print_exc()
-
-                    await websocket.send_text(
-                        json.dumps(
-                            {
-                                "type": "error",
-                                "message": (
-                                    "Face "
-                                    "enrollment "
-                                    "failed."
-                                ),
-                            }
-                        )
-                    )
+                await websocket.send_text(
+                    json.dumps(result)
+                )
 
                 continue
 
@@ -531,223 +664,71 @@ async def websocket_endpoint(
             # USER TEXT
             # =================================================
 
-            if (
-                message_type
-                != "user_text"
-            ):
+            if message_type == "user_text":
+
+                user_text = msg.get(
+                    "text",
+                    "",
+                ).strip()
+
+                if not user_text:
+
+                    continue
+
+                await handle_user_text(
+                    websocket,
+                    user_text,
+                )
+
                 continue
 
-            user_text = message.get(
-                "text",
-                "",
-            ).strip()
+            # =================================================
+            # ACTION RESULT
+            # =================================================
 
-            if not user_text:
+            if message_type == "action_result":
+
+                request_id = msg.get(
+                    "request_id"
+                )
+
+                results = msg.get(
+                    "results",
+                    [],
+                )
+
+                if request_id:
+
+                    pending_action_results[
+                        request_id
+                    ] = results
+
+                    print(
+                        "[server] Received action result:",
+                        request_id,
+                    )
+
                 continue
+
+            # =================================================
+            # UNKNOWN MESSAGE
+            # =================================================
 
             print(
-                f"[server] "
-                f"{current_user} -> "
-                f"{user_text}"
+                "[server] Ignoring unknown "
+                f"message type: {message_type}"
             )
-
-            # =================================================
-            # OLLAMA
-            # =================================================
-
-            try:
-
-                start = time.time()
-
-                reply = (
-                    await asyncio.to_thread(
-                        ask_ollama,
-                        user_text,
-                        current_user,
-                    )
-                )
-
-                elapsed = (
-                    time.time()
-                    - start
-                )
-
-                print(
-                    f"[server] "
-                    f"LLM took "
-                    f"{elapsed:.2f}s"
-                )
-
-                await websocket.send_text(
-                    json.dumps(
-                        {
-                            "type": (
-                                "assistant_text"
-                            ),
-                            "text": reply,
-                            "user": (
-                                current_user
-                            ),
-                        }
-                    )
-                )
-
-            except requests.ConnectionError:
-
-                print(
-                    "[server] "
-                    "Ollama connection failed."
-                )
-
-                await websocket.send_text(
-                    json.dumps(
-                        {
-                            "type": (
-                                "assistant_text"
-                            ),
-                            "text": (
-                                "Ollama is not "
-                                "running right now. "
-                                "Please start "
-                                "Ollama and try again."
-                            ),
-                            "user": (
-                                current_user
-                            ),
-                        }
-                    )
-                )
-
-            except requests.Timeout:
-
-                print(
-                    "[server] "
-                    "Ollama request timed out."
-                )
-
-                await websocket.send_text(
-                    json.dumps(
-                        {
-                            "type": (
-                                "assistant_text"
-                            ),
-                            "text": (
-                                "The AI is taking "
-                                "too long to respond. "
-                                "Please try again."
-                            ),
-                            "user": (
-                                current_user
-                            ),
-                        }
-                    )
-                )
-
-            except Exception:
-
-                print(
-                    "[server] "
-                    "ERROR handling message:"
-                )
-
-                traceback.print_exc()
-
-                try:
-
-                    await websocket.send_text(
-                        json.dumps(
-                            {
-                                "type": (
-                                    "assistant_text"
-                                ),
-                                "text": (
-                                    "Sorry, I ran "
-                                    "into an error "
-                                    "processing that."
-                                ),
-                                "user": (
-                                    current_user
-                                ),
-                            }
-                        )
-                    )
-
-                except Exception:
-                    pass
 
     except WebSocketDisconnect:
 
         print(
-            "[server] "
-            "client disconnected"
+            "[server] Mac client disconnected."
         )
 
     except Exception:
 
         print(
-            "[server] "
-            "WebSocket error:"
+            "[server] WebSocket error:"
         )
 
         traceback.print_exc()
-
-        try:
-            await websocket.close()
-        except Exception:
-            pass
-
-
-# ============================================================
-# STARTUP
-# ============================================================
-
-@app.on_event("startup")
-async def startup_event():
-
-    print("=" * 60)
-
-    print(
-        "              GROOT BRAIN SERVER"
-    )
-
-    print("=" * 60)
-
-    print(
-        f"Server      : "
-        f"http://{HOST}:{PORT}"
-    )
-
-    print(
-        f"WebSocket   : "
-        f"ws://localhost:{PORT}/ws"
-    )
-
-    print(
-        f"Ollama      : "
-        f"{OLLAMA_URL}"
-    )
-
-    print(
-        f"Model       : "
-        f"{OLLAMA_MODEL}"
-    )
-
-    print(
-        "Face system : enabled"
-    )
-
-    status = (
-        face_service.status()
-    )
-
-    print(
-        f"People      : "
-        f"{status['people']}"
-    )
-
-    print(
-        f"Samples     : "
-        f"{status['sample_count']}"
-    )
-
-    print("=" * 60)
