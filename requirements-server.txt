@@ -1,0 +1,6 @@
+fastapi>=0.110
+uvicorn[standard]>=0.27
+requests>=2.31
+face-recognition>=1.3
+opencv-python>=4.9
+numpy>=1.26

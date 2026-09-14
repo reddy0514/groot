@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 import time
 import urllib.parse
 import webbrowser
@@ -297,6 +298,58 @@ def paste_text(
 
 
 # ============================================================
+# WRITE TEXTEDIT DOCUMENT
+# ============================================================
+
+def _applescript_string(text: str) -> str:
+    """Return *text* as an AppleScript expression, preserving newlines."""
+
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+
+    def quote(line: str) -> str:
+        return '"' + line.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+    return " & return & ".join(quote(line) for line in lines)
+
+
+def write_textedit_document(text: str) -> str:
+    """Append text using TextEdit's own automation API.
+
+    Unlike Cmd+V, this does not depend on macOS Accessibility permission for
+    simulated keyboard events. Automation permission for the terminal/Python
+    app may be requested by macOS the first time this runs.
+    """
+
+    if not text:
+        return "There is no text to write."
+
+    script = (
+        'tell application "TextEdit"\n'
+        'activate\n'
+        'if not (exists front document) then make new document\n'
+        'set text of front document to (text of front document & '
+        + _applescript_string(text)
+        + ')\nend tell'
+    )
+
+    try:
+        completed = subprocess.run(
+            ["osascript", "-e", script],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    except Exception as exc:
+        return f"I couldn't write in TextEdit: {exc}"
+
+    if completed.returncode != 0:
+        detail = completed.stderr.strip() or "TextEdit automation failed."
+        return f"I couldn't write in TextEdit: {detail}"
+
+    return "Text written in TextEdit."
+
+
+# ============================================================
 # TYPE TEXT
 # ============================================================
 
@@ -367,11 +420,7 @@ def open_textedit_and_type(
 
     time.sleep(0.7)
 
-    # --------------------------------------------------------
-    # Paste
-    # --------------------------------------------------------
-
-    return paste_text(text)
+    return write_textedit_document(text)
 
 
 # ============================================================
@@ -587,6 +636,54 @@ def search_web(
             f"I couldn't search for "
             f"{query}: {exc}"
         )
+
+
+# ============================================================
+# PLAY YOUTUBE
+# ============================================================
+
+def play_youtube(query: str) -> str:
+    """Find the requested video at execution time, then open that result.
+
+    The brain deliberately sends the title rather than inventing a video URL.
+    ``yt-dlp`` resolves YouTube's current top search result on the Mac, where
+    the browser will play it, so song requests remain accurate as results
+    change over time.
+    """
+
+    if not query:
+        return "No YouTube search was provided."
+
+    try:
+        completed = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "yt_dlp",
+                "--no-playlist",
+                "--get-id",
+                f"ytsearch1:{query}",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired:
+        return "I couldn't find that YouTube video in time."
+    except Exception as exc:
+        return f"I couldn't search YouTube: {exc}"
+
+    video_id = completed.stdout.strip().splitlines()
+    if completed.returncode != 0 or not video_id:
+        detail = completed.stderr.strip() or "No matching YouTube video was found."
+        return f"I couldn't find that YouTube video: {detail}"
+
+    return open_url(
+        "https://www.youtube.com/watch?v="
+        + urllib.parse.quote(video_id[0], safe="")
+        + "&autoplay=1"
+    )
 
 
 # ============================================================

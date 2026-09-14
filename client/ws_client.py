@@ -40,6 +40,7 @@ from actions import (
     press_key,
     hotkey,
     open_url,
+    play_youtube,
     search_web,
     screenshot,
     wait,
@@ -515,12 +516,19 @@ class BrainClient:
                     action
                 )
 
+                # Most action functions return a user-readable error instead
+                # of raising. Do not report that as successful to the Windows
+                # brain, otherwise Groot says an empty document was written.
+                result_text = str(result)
+                failed = result_text.lower().startswith((
+                    "i couldn't",
+                    "no ",
+                ))
+
                 results.append({
-                    "success": True,
+                    "success": not failed,
                     "action": action,
-                    "message": str(
-                        result
-                    ),
+                    "message": result_text,
                 })
 
                 print(
@@ -798,6 +806,30 @@ class BrainClient:
                 )
 
             return search_web(
+                query
+            )
+
+        # ====================================================
+        # PLAY YOUTUBE
+        # ====================================================
+
+        if action_type == "play_youtube":
+
+            query = action.get(
+                "query",
+                "",
+            )
+
+            if not isinstance(
+                query,
+                str,
+            ):
+
+                raise ValueError(
+                    "query must be a string."
+                )
+
+            return play_youtube(
                 query
             )
 
