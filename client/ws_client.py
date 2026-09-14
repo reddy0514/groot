@@ -86,6 +86,16 @@ class BrainClient:
         self.ws = await websockets.connect(
             self.uri,
             max_size=10 * 1024 * 1024,
+            # A tight default keepalive (20s ping_interval /
+            # 20s ping_timeout) is easy to blow through on a
+            # home Wi-Fi hop between two laptops -- any bit of
+            # jitter (firewall/AV packet inspection, a Wi-Fi
+            # retransmit, the server's --reload watcher pausing
+            # briefly) is enough to trigger a false "keepalive
+            # ping timeout" disconnect even when nothing is
+            # actually hung. Loosen both sides generously.
+            ping_interval=30,
+            ping_timeout=60,
         )
 
         print(
@@ -512,8 +522,27 @@ class BrainClient:
 
             try:
 
-                result = await self.execute_action(
-                    action
+                # ------------------------------------------------
+                # execute_action() does real macOS work
+                # (subprocess.run, pyautogui, time.sleep) that is
+                # entirely synchronous. Running it directly on the
+                # event loop blocks the websocket library's
+                # internal ping/pong keepalive task -- if any
+                # single action stalls even a little (a slow
+                # osascript call, a permission dialog, TextEdit's
+                # chooser eating a keystroke), the client can't
+                # answer the server's ping within ping_timeout and
+                # the whole connection gets forcibly dropped
+                # (WebSocketDisconnect code 1006).
+                #
+                # Running it in a thread keeps the event loop free
+                # so the connection survives even if one action
+                # runs long.
+                # ------------------------------------------------
+
+                result = await asyncio.to_thread(
+                    self.execute_action,
+                    action,
                 )
 
                 # Most action functions return a user-readable error instead
@@ -555,13 +584,18 @@ class BrainClient:
     # EXECUTE ONE ACTION
     # ========================================================
 
-    async def execute_action(
+    def execute_action(
         self,
         action: dict,
     ) -> str:
         """
         Execute one approved action locally
         on the Mac.
+
+        NOTE: intentionally synchronous -- this is run via
+        asyncio.to_thread() by execute_actions() so that macOS
+        subprocess/pyautogui calls never block the event loop
+        (see the comment at that call site).
         """
 
         action_type = action.get(

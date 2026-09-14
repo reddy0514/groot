@@ -127,12 +127,33 @@ def activate_app(app_name: str) -> bool:
 # CREATE NEW TEXTEDIT DOCUMENT
 # ============================================================
 
-def create_textedit_document() -> bool:
+def create_textedit_document(
+    text: str = "",
+) -> bool:
     """
-    Create a real new TextEdit document.
+    Create a real new TextEdit document, optionally with text
+    already in it, using AppleScript directly against TextEdit's
+    own scripting dictionary.
 
-    This fixes the situation where TextEdit opens
-    the document/file chooser instead of a blank document.
+    WHY THIS CHANGED FROM pyautogui.hotkey("command", "n"):
+
+    The keystroke-synthesis approach requires the calling
+    process (Terminal/VS Code/python) to have macOS
+    Accessibility permission granted. Activating an app via
+    `osascript ... to activate` only needs the separate
+    Automation permission -- so it's entirely possible for
+    TextEdit to visibly open while pyautogui's keystrokes are
+    silently dropped by macOS. Critically, pyautogui does NOT
+    raise an exception when this happens, which is why this
+    function always reported success even when nothing had
+    actually happened on screen.
+
+    Driving TextEdit through its own AppleScript dictionary
+    (`make new document`, `set text of ...`) only needs the
+    same Automation permission already required for `activate`,
+    so it works reliably without any extra permission dance,
+    and also removes the earlier fixed sleep()s / keystroke
+    timing race entirely.
     """
 
     print(
@@ -141,25 +162,37 @@ def create_textedit_document() -> bool:
 
     try:
 
-        # First make TextEdit active.
+        script = (
+            'tell application "TextEdit"\n'
+            "  activate\n"
+            "  set newDoc to make new document\n"
+        )
+
+        if text:
+
+            # Escape backslashes and double quotes so the
+            # text survives being embedded in an AppleScript
+            # string literal.
+            escaped = (
+                text
+                .replace("\\", "\\\\")
+                .replace('"', '\\"')
+            )
+
+            script += (
+                f'  set text of newDoc to "{escaped}"\n'
+            )
+
+        script += "end tell\n"
+
         subprocess.run(
             [
                 "osascript",
                 "-e",
-                'tell application "TextEdit" to activate',
+                script,
             ],
-            check=False,
+            check=True,
         )
-
-        time.sleep(1.0)
-
-        # Cmd + N creates a new document.
-        pyautogui.hotkey(
-            "command",
-            "n",
-        )
-
-        time.sleep(1.5)
 
         print(
             "[action] New TextEdit document created."
@@ -195,6 +228,21 @@ def open_app(
         return (
             f"I couldn't open {app}."
         )
+
+    # --------------------------------------------------------
+    # TextEdit needs a follow-up Cmd+N or it may be sitting on
+    # its "open a file" chooser instead of an editable blank
+    # document. This used to only happen when the caller went
+    # through open_textedit_and_type() -- but the LLM planner
+    # sometimes emits a bare open_app action followed by a
+    # separate type_text action instead of the combined one,
+    # which skipped this step entirely and caused pastes to
+    # land nowhere. Do it here too so it's safe either way.
+    # --------------------------------------------------------
+
+    if app == "TextEdit":
+
+        create_textedit_document()
 
     return (
         f"Opened {app}."
@@ -370,9 +418,10 @@ def open_textedit_and_type(
     """
     Specifically handles TextEdit.
 
-    1. Open TextEdit
-    2. Create a NEW document
-    3. Paste text into it
+    Creates a new document with the given text already set,
+    via a single AppleScript call (see create_textedit_document
+    for why this replaced the old activate -> Cmd+N ->
+    clipboard -> Cmd+V pyautogui sequence).
     """
 
     if not text:
@@ -386,41 +435,16 @@ def open_textedit_and_type(
         "[action] Opening TextEdit..."
     )
 
-    if not activate_app("TextEdit"):
-
-        return (
-            "I couldn't open TextEdit."
-        )
-
-    # --------------------------------------------------------
-    # IMPORTANT:
-    # TextEdit may show the document chooser.
-    # Cmd+N creates a new blank document.
-    # --------------------------------------------------------
-
-    if not create_textedit_document():
+    if not create_textedit_document(
+        text
+    ):
 
         return (
             "I couldn't create a new "
             "TextEdit document."
         )
 
-    # --------------------------------------------------------
-    # Make absolutely sure TextEdit is active.
-    # --------------------------------------------------------
-
-    subprocess.run(
-        [
-            "osascript",
-            "-e",
-            'tell application "TextEdit" to activate',
-        ],
-        check=False,
-    )
-
-    time.sleep(0.7)
-
-    return write_textedit_document(text)
+    return "Done."
 
 
 # ============================================================
